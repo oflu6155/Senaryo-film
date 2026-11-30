@@ -1,7 +1,7 @@
 import os
 import uuid
-import shutil
-import asyncio
+import json
+import time
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -168,7 +168,6 @@ def split_scenes(client: genai.Client, script: str) -> list[dict]:
             response_schema=schema,
         ),
     )
-    import json
     scenes = json.loads(resp.text or "[]")
     if not scenes:
         return [{"narration": script[:400], "visual_prompt": "Cinematic dramatic scene, realistic lighting, steady camera"}]
@@ -182,7 +181,6 @@ def generate_scene_video(client: genai.Client, prompt: str, out_mp4: Path, fallb
             prompt=prompt,
             config=types.GenerateVideosConfig(aspect_ratio="16:9", duration_seconds=5),
         )
-        import time
         while not operation.done:
             time.sleep(5)
             operation = client.operations.get(operation)
@@ -271,4 +269,39 @@ async def generate_film(
     summaries: list[str] = []
 
     for idx, sc in enumerate(scenes, start=1):
-        narration = (sc.get("narration")
+        narration = (sc.get("narration") or "").strip()
+        visual_prompt = (sc.get("visual_prompt") or "").strip()
+
+        audio_path = work_dir / f"scene_{idx}.mp3"
+        raw_video_path = work_dir / f"raw_{idx}.mp4"
+        fallback_img_path = work_dir / f"scene_{idx}.png"
+        merged_path = work_dir / f"merged_{idx}.mp4"
+
+        if narration:
+            await generate_tts(narration, voice, audio_path)
+
+        scene_video = generate_scene_video(client, visual_prompt, raw_video_path, fallback_img_path)
+
+        if audio_path.exists() and audio_path.stat().st_size > 0:
+            merge_scene_with_audio(scene_video, audio_path, merged_path)
+            merged_clips.append(merged_path)
+        else:
+            merged_clips.append(scene_video)
+
+        summaries.append(f"Sahne {idx}: {narration}")
+
+    final_video = work_dir / "final.mp4"
+    concat_clips(merged_clips, final_video, work_dir)
+
+    return {
+        "video_url": f"/video/{job_id}",
+        "summary": "\n".join(summaries),
+    }
+
+
+@app.get("/video/{job_id}")
+async def get_video(job_id: str):
+    video_path = BASE_DIR / job_id / "final.mp4"
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Video bulunamadı.")
+    return FileResponse(path=str(video_path), media_type="video/mp4", filename=f"senaryo_{job_id}.mp4")
