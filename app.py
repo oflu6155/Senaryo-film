@@ -8,7 +8,7 @@ from typing import Optional
 
 import edge_tts
 from fastapi import FastAPI, Form, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, Response
 from google import genai
 from google.genai import types
 
@@ -50,22 +50,23 @@ self.addEventListener('activate', (e) => {
 @app.get("/manifest.json")
 async def manifest():
     m, _ = build_manifest_and_sw()
-    return HTMLResponse(content=m, media_type="application/manifest+json")
+    return Response(content=m, media_type="application/manifest+json")
 
 
 @app.get("/sw.js")
 async def service_worker():
     _, sw = build_manifest_and_sw()
-    return HTMLResponse(content=sw, media_type="application/javascript")
+    return Response(content=sw, media_type="application/javascript")
 
 
 @app.get("/", response_class=HTMLResponse)
 async def home():
     return """<!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" translate="no">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="google" content="notranslate" />
   <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="/manifest.json" />
   <title>Senaryo Film</title>
@@ -77,60 +78,95 @@ async def home():
     textarea, input, select { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 0.95rem; }
     textarea { min-height: 170px; resize: vertical; }
     button { margin-top: 16px; width: 100%; padding: 12px; border: 0; border-radius: 10px; background: #22c55e; color: #052e16; font-weight: 700; font-size: 1rem; cursor: pointer; }
-    #status { margin-top: 14px; font-size: 0.9rem; color: #93c5fd; white-space: pre-wrap; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    #status { margin-top: 14px; font-size: 0.9rem; color: #93c5fd; white-space: pre-wrap; word-break: break-word; }
     video { width: 100%; margin-top: 14px; border-radius: 10px; background: #000; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Senaryo Film Üretici</h1>
-    <form id="filmForm">
+    <form id="filmForm" action="javascript:void(0);" method="post" novalidate>
       <label>Gemini API Anahtarı (boş bırakılırsa Render ortam değişkeni kullanılır)</label>
-      <input type="password" name="api_key" placeholder="AIza..." />
+      <input type="password" id="apiKeyInput" name="api_key" placeholder="AIza..." autocomplete="off" />
 
       <label>Seslendirme Sesi (Edge-TTS)</label>
-      <select name="voice">
+      <select id="voiceSelect" name="voice">
         <option value="tr-TR-AhmetNeural">Türkçe - Ahmet (Erkek)</option>
         <option value="tr-TR-EmelNeural">Türkçe - Emel (Kadın)</option>
       </select>
 
       <label>Senaryo</label>
-      <textarea name="script" required placeholder="Sahne 1: Karadeniz'de sisli bir sabah..."></textarea>
+      <textarea id="scriptInput" name="script" placeholder="Sahne 1: Karadeniz'de sisli bir sabah..."></textarea>
 
-      <button type="submit">Videoyu Oluştur</button>
+      <button type="submit" id="submitBtn">Videoyu Oluştur</button>
     </form>
     <div id="status"></div>
     <video id="player" controls style="display:none;"></video>
   </div>
   <script>
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.getRegistrations().then((regs) => {
+        regs.forEach((r) => r.unregister());
+      }).catch(() => {});
     }
+
     const form = document.getElementById('filmForm');
+    const submitBtn = document.getElementById('submitBtn');
     const statusEl = document.getElementById('status');
     const player = document.getElementById('player');
 
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
+    async function handleGenerate(e) {
+      if (e) e.preventDefault();
+
+      const scriptVal = document.getElementById('scriptInput').value.trim();
+      const apiKeyVal = document.getElementById('apiKeyInput').value.trim();
+      const voiceVal = document.getElementById('voiceSelect').value;
+
+      if (!scriptVal) {
+        statusEl.textContent = "Lütfen önce bir senaryo metni gir.";
+        return;
+      }
+
+      submitBtn.disabled = true;
       statusEl.textContent = "Senaryo analiz ediliyor, ses ve video üretiliyor... Lütfen bekle.";
       player.style.display = "none";
 
-      const fd = new FormData(form);
+      const fd = new FormData();
+      fd.append("script", scriptVal);
+      fd.append("voice", voiceVal);
+      if (apiKeyVal) {
+        fd.append("api_key", apiKeyVal);
+      }
+
       try {
         const res = await fetch("/generate", { method: "POST", body: fd });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = JSON.parse(rawText);
+        } catch (_) {
+          data = { detail: rawText || ("HTTP " + res.status) };
+        }
+
         if (!res.ok) {
-          statusEl.textContent = "Hata: " + (data.detail || "Bilinmeyen hata");
+          statusEl.textContent = "Hata (" + res.status + "): " + (data.detail || "Bilinmeyen hata");
           return;
         }
+
         statusEl.textContent = "Tamamlandı!\n" + (data.summary || "");
         player.src = data.video_url;
         player.style.display = "block";
         player.load();
       } catch (err) {
-        statusEl.textContent = "Bağlantı hatası: " + err.message;
+        statusEl.textContent = "Bağlantı hatası: " + (err && err.message ? err.message : String(err));
+      } finally {
+        submitBtn.disabled = false;
       }
-    });
+    }
+
+    form.addEventListener('submit', handleGenerate);
+    submitBtn.addEventListener('click', handleGenerate);
   </script>
 </body>
 </html>"""
